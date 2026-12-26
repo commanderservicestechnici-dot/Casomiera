@@ -14,6 +14,12 @@ public final class TurnClock {
         remaining = durationMs;
         resume(now);
     }
+    public static TurnClock restorePaused(int players,int seconds,int index,long remaining,long now) {
+        TurnClock c=new TurnClock(players,seconds,now);
+        if(index<0||index>=players||remaining<0||remaining>c.durationMs)throw new IllegalArgumentException();
+        c.index=index;c.remaining=remaining;c.running=false;
+        return c;
+    }
     public long durationMs() { return durationMs; }
     public int current() { return index; }
     public int nextIndex() { return (index + 1) % players; }

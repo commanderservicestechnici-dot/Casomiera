@@ -20,13 +20,14 @@ jobs:
       - name: Test clock
         run: |
           mkdir -p test-output
-          javac -encoding UTF-8 -d test-output app/src/main/java/sk/casomiera/app/TurnClock.java tests/TurnClockTest.java
+          javac -encoding UTF-8 -d test-output app/src/main/java/sk/casomiera/app/TurnClock.java app/src/main/java/sk/casomiera/app/ScoreBoard.java tests/TurnClockTest.java tests/ScoreBoardTest.java
           java -cp test-output sk.casomiera.app.TurnClockTest
+          java -cp test-output sk.casomiera.app.ScoreBoardTest
       - name: Build APK
         run: gradle --no-daemon :app:assembleDebug
       - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk Casomiera-v1.0.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk Casomiera-v1.1.0.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: Casomiera-v1.0.0
-          path: Casomiera-v1.0.0.apk
+          name: Casomiera-v1.1.0
+          path: Casomiera-v1.1.0.apk
