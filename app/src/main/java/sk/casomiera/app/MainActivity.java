@@ -34,6 +34,10 @@ import android.widget.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.text.DateFormat;
+import java.util.Date;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Locale;
@@ -47,25 +51,31 @@ public class MainActivity extends Activity {
     private final ArrayList<Player> players = new ArrayList<>();
     private SharedPreferences prefs;
     private LinearLayout root, playerList;
-    private EditText durationField;
+    private EditText durationField, countdownField, warningField, timePenaltyField, violationField;
     private TextView activeName, nextName, clockState, voiceStatus, activeScore, penaltyNotice;
-    private Button pauseButton;
-    private ScoreBoard scores;
-    private boolean scoreScreen, roundEnded, roundScored, lastBatchFinal, swiping;
-    private int round=1;
-    private int lastPenalty=-1;
+    private Button pauseButton, violationButton, undoTurnButton;
+    private GameBook book=new GameBook();
+    private boolean roundEnded, waiting, swiping, statsAll=true, restoringBackup;
+    private int page=0;
+    private String lastNotice="";
     private String[] scoreDraft;
     private float downX,downY;
     private ClockFace face;
+    private Updater updater;
     private TextToSpeech tts;
     private ToneGenerator tone;
     private boolean ttsReady, destroyed, sound = true, hu;
-    private int duration = 60, lastSeconds = -1, speechToken;
+    private int duration = 60, countdown=5, timeoutPenalty=5, violationPenalty=15, lastSeconds=-1, speechToken;
+    private String warnings="";
+    private final HashSet<Integer> warningSeconds=new HashSet<>();
     private int shownIndex=-1, shownColor=0;
     private boolean shownRunning;
     private long nextAllowed;
     private TurnClock clock;
     private String maleVoice = "", femaleVoice = "";
+    private GameBook.Game game(){return book.active;}
+    private GameBook.Round current(){return game().current();}
+    private long wall(){return System.currentTimeMillis();}
 
     private static class Player {
         String name;
@@ -92,13 +102,19 @@ public class MainActivity extends Activity {
             }
             refreshVoiceStatus();
         }));
-        if(scores!=null)showScores();else showSetup();
+        if(game()!=null&&clock!=null)showScores();else showSetup();
+        updater=new Updater(this,hu);updater.check(false);
     }
 
     private void load() {
         hu = prefs.getBoolean("hu", false);
         sound = prefs.getBoolean("sound", true);
         duration = Math.max(10, Math.min(600, prefs.getInt("duration",60)));
+        countdown = Math.max(0, Math.min(duration,prefs.getInt("countdown",5)));
+        timeoutPenalty=Math.max(0,Math.min(999,prefs.getInt("timeoutPenalty",5)));
+        violationPenalty=Math.max(0,Math.min(999,prefs.getInt("violationPenalty",15)));
+        warnings=prefs.getString("warnings","");
+        parseWarnings(warnings,duration);
         maleVoice = prefs.getString("male_"+hu,"");
         femaleVoice = prefs.getString("female_"+hu,"");
         try {
@@ -109,46 +125,59 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) {}
         while (players.size()<2) players.add(new Player("",players.size()%2));
-        if(prefs.getBoolean("session",false))try{
-            JSONArray rows=new JSONArray(prefs.getString("scores","[]"));
-            if(rows.length()!=players.size())throw new IllegalArgumentException();
-            ScoreBoard loaded=new ScoreBoard(players.size());
-            long[] last=new long[players.size()];
-            scoreDraft=new String[players.size()];
-            for(int i=0;i<rows.length();i++){
-                JSONObject o=rows.getJSONObject(i);
-                loaded.restore(i,o.getLong("total"),o.getLong("timeout"));
-                last[i]=o.optLong("last",0);
-                scoreDraft[i]=o.optString("draft","");
-            }
-            if(prefs.getBoolean("undo",false))loaded.restoreLast(last);
-            round=Math.max(1,prefs.getInt("round",1));
-            roundEnded=prefs.getBoolean("roundEnded",false);
-            roundScored=prefs.getBoolean("roundScored",false);
-            lastBatchFinal=prefs.getBoolean("lastBatchFinal",false);
-            clock=TurnClock.restorePaused(players.size(),duration,prefs.getInt("turnIndex",0),
-                prefs.getLong("turnRemaining",duration*1000L),now());
-            scores=loaded;
-        }catch(Exception ignored){scores=null;clock=null;scoreDraft=null;round=1;roundEnded=false;roundScored=false;lastBatchFinal=false;}
+        String raw=prefs.getString("gameBook",null);
+        try{
+            if(raw!=null)book=GameStore.decode(raw);
+            else if(prefs.getBoolean("session",false))migrateOldGame();
+        }catch(Exception e){
+            if(raw!=null)prefs.edit().putString("gameBook_recovery",raw).apply();
+            book=new GameBook();
+        }
+        if(game()!=null)try{
+            if(game().names.length!=players.size())throw new IllegalArgumentException();
+            for(int i=0;i<players.size();i++)if(!game().names[i].equals(players.get(i).name))throw new IllegalArgumentException();
+            roundEnded=current().completed||prefs.getBoolean("roundEnded",false);
+            waiting=prefs.getBoolean("waiting",false);
+            long remaining=Math.max(0,Math.min(duration*1000L,prefs.getLong("turnRemaining",duration*1000L)));
+            // Legacy automatic clock did not preserve an expired waiting state.
+            if(!waiting&&remaining==0&&!roundEnded)remaining=duration*1000L;
+            clock=TurnClock.restorePaused(players.size(),duration,
+                Math.max(0,Math.min(players.size()-1,prefs.getInt("turnIndex",0))),remaining,now());
+            scoreDraft=new String[players.size()];Arrays.fill(scoreDraft,"");
+            JSONArray draft=new JSONArray(prefs.getString("scoreDraft","[]"));
+            for(int i=0;i<draft.length()&&i<scoreDraft.length;i++)scoreDraft[i]=draft.optString(i,"");
+        }catch(Exception e){book.archive(wall());clock=null;}
     }
-
+    private void migrateOldGame() throws Exception {
+        JSONArray values=new JSONArray(prefs.getString("scores","[]"));
+        if(values.length()!=players.size())return;
+        GameBook.Game g=book.start(playerNames(),wall());
+        int oldRound=Math.max(1,prefs.getInt("round",1));
+        g.rounds.clear();
+        GameBook.Round r=g.addRound(oldRound,wall());
+        for(int i=0;i<values.length();i++){
+            JSONObject o=values.getJSONObject(i);long total=Math.max(0,o.optLong("total",0));long timed=Math.max(0,Math.min(total,o.optLong("timeout",0)));
+            if(total>timed)r.add(GameBook.LEGACY_POINTS,i,total-timed,wall(),false);
+            if(timed>0)r.add(GameBook.LEGACY_TIME,i,timed,wall(),false);
+        }
+        // Older versions have no per-round winner or timing data. Retain the totals without inventing it.
+        if(prefs.getBoolean("roundScored",false)){r.legacy=true;r.complete(new int[players.size()],-1,wall());}
+    }
+    private String[] playerNames(){String[] names=new String[players.size()];for(int i=0;i<names.length;i++)names[i]=players.get(i).name;return names;}
     private void save() {
+        if(restoringBackup)return;
         JSONArray a=new JSONArray();
-        try { for (Player p:players) { JSONObject o=new JSONObject(); o.put("name",p.name); o.put("kind",p.kind); a.put(o); } }
-        catch (Exception ignored) {}
+        try { for (Player p:players) { JSONObject o=new JSONObject();o.put("name",p.name);o.put("kind",p.kind);a.put(o); } }catch(Exception ignored){}
         SharedPreferences.Editor e=prefs.edit().putString("players",a.toString()).putBoolean("hu",hu).putBoolean("sound",sound)
-            .putInt("duration",duration).putString("male_"+hu,maleVoice).putString("female_"+hu,femaleVoice);
-        e.putBoolean("session",scores!=null);
-        if(scores!=null&&clock!=null){
-            JSONArray rows=new JSONArray();
-            try{for(int i=0;i<scores.size();i++){
-                JSONObject o=new JSONObject();o.put("total",scores.total(i));o.put("timeout",scores.timeoutPoints(i));
-                o.put("last",scores.lastAddition(i));o.put("draft",scoreDraft[i]);rows.put(o);
-            }}catch(Exception ignored){}
-            e.putString("scores",rows.toString()).putBoolean("undo",scores.canUndo()).putInt("round",round)
-                .putBoolean("roundEnded",roundEnded).putBoolean("roundScored",roundScored).putBoolean("lastBatchFinal",lastBatchFinal)
+            .putInt("duration",duration).putString("male_"+hu,maleVoice).putString("female_"+hu,femaleVoice)
+            .putInt("countdown",countdown).putString("warnings",warnings).putInt("timeoutPenalty",timeoutPenalty)
+            .putInt("violationPenalty",violationPenalty).putBoolean("session",game()!=null);
+        try{e.putString("gameBook",GameStore.encode(book));}catch(Exception ex){return;}
+        if(game()!=null&&clock!=null){
+            JSONArray draft=new JSONArray();if(scoreDraft!=null)for(String d:scoreDraft)draft.put(d);
+            e.putString("scoreDraft",draft.toString()).putBoolean("roundEnded",roundEnded).putBoolean("waiting",waiting)
                 .putInt("turnIndex",clock.current()).putLong("turnRemaining",clock.millis(now()));
-        }else e.remove("scores");
+        }
         e.apply();
     }
 
@@ -196,9 +225,8 @@ public class MainActivity extends Activity {
     }
 
     private void showSetup() {
-        clock=null; scores=null; scoreScreen=false; scoreDraft=null;
-        round=1;roundEnded=false;roundScored=false;lastBatchFinal=false;lastPenalty=-1;
-        save(); handler.removeCallbacks(tick);
+        page=0;clock=null;scoreDraft=null;roundEnded=false;waiting=false;lastNotice="";
+        save();handler.removeCallbacks(tick);
         cancelSpeech();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         newRoot();
@@ -208,7 +236,7 @@ public class MainActivity extends Activity {
         Button language=button(hu?"HU / SK":"SK / HU",PANEL,MUTED);
         header.addView(language,new LinearLayout.LayoutParams(dp(88),dp(42)));
         language.setOnClickListener(v->{
-            readDuration(false); save(); hu=!hu;
+            readSettings(false);save();hu=!hu;if(updater!=null)updater.setHungarian(hu);
             maleVoice=prefs.getString("male_"+hu,""); femaleVoice=prefs.getString("female_"+hu,"");
             save(); showSetup();
         });
@@ -232,12 +260,29 @@ public class MainActivity extends Activity {
         settings.addView(sec);
         marginAdd(content,settings,-2,8);
         content.addView(label(tr("10–600 sekúnd • predvolené 60","10–600 másodperc • alapérték 60"),13,MUTED,false));
+        countdownField=settingField(content,tr("Hlasové odpočítavanie od (s)","Hangos visszaszámlálás ettől (mp)"),String.valueOf(countdown),true);
+        content.addView(label(tr("0 = vypnuté. Napr. 10 znamená 10, 9 … 1.","0 = kikapcsolva. Pl. 10: 10, 9 … 1."),13,MUTED,false));
+        warningField=settingField(content,tr("Oznámiť zostávajúci čas (s)","Hátralévő idő bemondása (mp)"),warnings,false);
+        warningField.setHint("30, 15, 10");content.addView(label(tr("Voliteľné upozornenia oddelené čiarkou.","Opcionális, vesszővel elválasztott időpontok."),13,MUTED,false));
+        timePenaltyField=settingField(content,tr("Trest za vypršaný čas","Időtúllépés büntetése"),String.valueOf(timeoutPenalty),true);
+        violationField=settingField(content,tr("Trest za porušenie pravidiel","Szabálysértés büntetése"),String.valueOf(violationPenalty),true);
         gap(content,14);
         Switch sw=new Switch(this); sw.setText(tr("Hlas, alarm a odpočítavanie","Hang, riasztás és visszaszámlálás")); sw.setTextColor(TEXT); sw.setChecked(sound);
         sw.setOnCheckedChangeListener((b,on)->{sound=on;save();}); marginAdd(content,sw,48,0);
         Button speech=button(tr("Nastaviť a vyskúšať hlasy","Hangok beállítása és próbája"),PANEL,TEXT);
         marginAdd(content,speech,48,8); speech.setOnClickListener(v->voiceSettings());
         voiceStatus=label("",13,MUTED,false); marginAdd(content,voiceStatus,-2,8); refreshVoiceStatus();
+        Button update=button(tr("Skontrolovať aktualizáciu","Frissítés keresése"),PANEL,TEXT);
+        marginAdd(content,update,48,8);update.setOnClickListener(v->{if(updater!=null)updater.check(true);});
+        LinearLayout archiveRow=row();
+        Button history=button(tr("História hier","Játékelőzmények"),PANEL,GREEN);
+        Button stats=button(tr("Štatistika","Statisztika"),PANEL,GREEN);
+        archiveRow.addView(history,new LinearLayout.LayoutParams(0,dp(48),1));
+        LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(0,dp(48),1);sp.leftMargin=dp(8);archiveRow.addView(stats,sp);
+        history.setOnClickListener(v->{readSettings(false);save();showHistory();});stats.setOnClickListener(v->{readSettings(false);save();showStats();});
+        marginAdd(content,archiveRow,-2,8);
+        Button backup=button(tr("Záloha a obnova","Mentés és visszaállítás"),PANEL,TEXT);
+        marginAdd(content,backup,46,8);backup.setOnClickListener(v->backupMenu());
         gap(content,12);
         Button start=button(tr("SPUSTIŤ HRU","JÁTÉK INDÍTÁSA"),GREEN,BG); start.setTextSize(19);
         marginAdd(root,start,60,10); start.setOnClickListener(v->startGame());
@@ -277,248 +322,457 @@ public class MainActivity extends Activity {
         }
     }
 
-    private boolean readDuration(boolean validate) {
+    private EditText settingField(LinearLayout content,String title,String value,boolean numeric){
+        gap(content,12);content.addView(label(title,15,TEXT,true));
+        EditText field=input(value,"");field.setInputType(numeric?InputType.TYPE_CLASS_NUMBER:InputType.TYPE_CLASS_TEXT);
+        field.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(numeric?3:80)});
+        marginAdd(content,field,46,5);return field;
+    }
+    private int number(EditText v,int fallback,int min,int max,boolean validate){
+        if(v==null)return fallback;
+        try{int n=Integer.parseInt(v.getText().toString().trim());if(n<min||n>max)throw new NumberFormatException();return n;}
+        catch(Exception e){if(validate)v.setError(min+"–"+max);return -1;}
+    }
+    private boolean parseWarnings(String value,int limit){
+        HashSet<Integer> parsed=new HashSet<>();
+        if(!value.trim().isEmpty())try{
+            for(String part:value.trim().split("[,;\\s]+")){int n=Integer.parseInt(part);if(n<1||n>limit)throw new NumberFormatException();parsed.add(n);}
+        }catch(Exception e){return false;}
+        warningSeconds.clear();warningSeconds.addAll(parsed);return true;
+    }
+    private boolean readSettings(boolean validate){
         if(durationField==null)return true;
-        try { int x=Integer.parseInt(durationField.getText().toString().trim()); if(x<10||x>600)throw new NumberFormatException(); duration=x; return true; }
-        catch(NumberFormatException e){if(validate)durationField.setError(tr("Zadaj 10 až 600","10 és 600 között"));return false;}
+        int d=number(durationField,duration,10,600,validate);
+        int c=number(countdownField,countdown,0,d<0?600:d,validate);
+        int t=number(timePenaltyField,timeoutPenalty,0,999,validate),v=number(violationField,violationPenalty,0,999,validate);
+        String w=warningField==null?warnings:warningField.getText().toString().trim();
+        boolean wOk=parseWarnings(w,d<0?duration:d);
+        if(!wOk&&validate&&warningField!=null)warningField.setError(tr("Čísla 1 až dĺžka ťahu, oddelené čiarkou","1 és a köridő közötti számok, vesszővel"));
+        if(d<0||c<0||t<0||v<0||!wOk)return false;
+        duration=d;countdown=c;timeoutPenalty=t;violationPenalty=v;warnings=w;return true;
     }
-    private void startGame() {
-        if(!readDuration(true))return;
-        for(Player p:players) if(p.name.trim().isEmpty()){Toast.makeText(this,tr("Vyplň všetky mená hráčov.","Töltsd ki az összes nevet."),Toast.LENGTH_SHORT).show();return;}
-        for(Player p:players)p.name=p.name.trim();
-        hideKeyboard();
-        scores=new ScoreBoard(players.size());round=1;
-        beginRound();
+    private void startGame(){
+        if(!readSettings(true))return;
+        HashSet<String> names=new HashSet<>();
+        for(Player p:players){
+            p.name=p.name.trim();
+            if(p.name.isEmpty()||!names.add(p.name.toLowerCase(Locale.ROOT))){
+                Toast.makeText(this,tr("Vyplň jedinečné mená všetkých hráčov.","Adj meg különböző játékosneveket."),Toast.LENGTH_LONG).show();return;
+            }
+        }
+        hideKeyboard();book.start(playerNames(),wall());startRound();
     }
-
-    private void beginRound(){
-        roundEnded=false;roundScored=false;lastBatchFinal=false;lastPenalty=-1;
-        scores.clearUndo();
-        scoreDraft=new String[players.size()];java.util.Arrays.fill(scoreDraft,"");
-        clock=new TurnClock(players.size(),duration,now());
-        showGame();nextAllowed=now()+350;lastSeconds=-1;save();announce(false);
-        handler.removeCallbacks(tick);handler.post(tick);
+    private void startRound(){
+        roundEnded=false;waiting=false;lastNotice="";
+        scoreDraft=new String[players.size()];Arrays.fill(scoreDraft,"");
+        clock=new TurnClock(players.size(),duration,now());showGame();nextAllowed=now()+350;lastSeconds=-1;save();
+        announce(false);handler.removeCallbacks(tick);handler.post(tick);
     }
-
-    private void showGame() {
-        scoreScreen=false;
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        newRoot(); voiceStatus=null; shownIndex=-1; shownColor=0;
+    private void nextRound(){
+        if(game()==null||!current().completed)return;
+        game().addRound(current().number+1,wall());startRound();
+    }
+    private void tabs(){
+        LinearLayout tabs=row();
+        String[] names=hu?new String[]{"Időmérő","Pontok","Előzmények","Statisztika"}:new String[]{"Časomiera","Body","História","Štatistika"};
+        for(int i=0;i<4;i++){
+            int index=i;
+            Button b=button(names[i],i==page?GREEN:PANEL,i==page?BG:MUTED);b.setTextSize(12);b.setPadding(dp(2),0,dp(2),0);
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(43),1);if(i>0)lp.leftMargin=dp(5);tabs.addView(b,lp);
+            b.setOnClickListener(v->navigate(index));
+        }
+        marginAdd(root,tabs,-2,9);
+    }
+    private void navigate(int index){
+        if(index==page)return;
+        if(page==0&&game()==null){readSettings(false);save();}
+        if(index==0){if(game()==null)showSetup();else returnToClock();}
+        else if(index==1){if(game()==null)showSetup();else showScores();}
+        else if(index==2)showHistory();else showStats();
+    }
+    private void showGame(){
+        if(game()==null)return;
+        page=0;getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);newRoot();
+        voiceStatus=null;shownIndex=-1;shownColor=0;
         LinearLayout header=row();
-        clockState=label("",15,GREEN,true); header.addView(clockState,new LinearLayout.LayoutParams(0,-2,1));
-        Button exit=button(roundEnded?tr("Výsledky","Eredmények"):tr("Koniec kola","Kör vége"),PANEL,MUTED);
-        header.addView(exit,new LinearLayout.LayoutParams(dp(120),dp(44)));
-        exit.setOnClickListener(v->{if(roundEnded)showScores();else askExit();});
-        root.addView(header);
-        activeName=label("",40,TEXT,true);activeName.setGravity(Gravity.CENTER);activeName.setMaxLines(2);
-        marginAdd(root,activeName,-2,8);
-        activeScore=label("",16,MUTED,true);activeScore.setGravity(Gravity.CENTER);marginAdd(root,activeScore,-2,4);
+        clockState=label("",15,GREEN,true);header.addView(clockState,new LinearLayout.LayoutParams(0,-2,1));
+        Button mute=button(sound?tr("Zvuk zap.","Hang be"):tr("Zvuk vyp.","Hang ki"),PANEL,MUTED);
+        header.addView(mute,new LinearLayout.LayoutParams(dp(88),dp(40)));
+        mute.setOnClickListener(v->{sound=!sound;if(!sound)cancelSpeech();save();mute.setText(sound?tr("Zvuk zap.","Hang be"):tr("Zvuk vyp.","Hang ki"));});
+        Button exit=button(roundEnded?tr("Výsledky","Eredmények"):tr("Koniec kola","Kör vége"),PANEL,TEXT);
+        LinearLayout.LayoutParams ep=new LinearLayout.LayoutParams(dp(104),dp(40));ep.leftMargin=dp(7);header.addView(exit,ep);
+        exit.setOnClickListener(v->{if(roundEnded)showScores();else askExit();});root.addView(header);
+        activeName=label("",38,TEXT,true);activeName.setGravity(Gravity.CENTER);activeName.setMaxLines(2);marginAdd(root,activeName,-2,6);
+        activeScore=label("",16,MUTED,true);activeScore.setGravity(Gravity.CENTER);marginAdd(root,activeScore,-2,3);
         face=new ClockFace(this);face.setClickable(true);face.setFocusable(true);
         face.setOnClickListener(v->{if(clock!=null&&clock.running()&&!roundEnded&&now()>=nextAllowed)advance();});
         root.addView(face,new LinearLayout.LayoutParams(-1,0,1));
-        penaltyNotice=label("",15,ORANGE,true);penaltyNotice.setGravity(Gravity.CENTER);penaltyNotice.setMaxLines(2);
-        marginAdd(root,penaltyNotice,-2,4);
-        nextName=label("",16,MUTED,false);nextName.setGravity(Gravity.CENTER);nextName.setMaxLines(2);
-        marginAdd(root,nextName,-2,6);
+        penaltyNotice=label("",15,ORANGE,true);penaltyNotice.setGravity(Gravity.CENTER);penaltyNotice.setMaxLines(2);marginAdd(root,penaltyNotice,-2,3);
+        nextName=label("",15,MUTED,false);nextName.setGravity(Gravity.CENTER);nextName.setMaxLines(2);marginAdd(root,nextName,-2,5);
         LinearLayout footer=row();
-        pauseButton=button(tr("Pauza","Szünet"),PANEL,TEXT);footer.addView(pauseButton,new LinearLayout.LayoutParams(0,dp(54),1));pauseButton.setOnClickListener(v->togglePause());
-        Button mute=button(sound?tr("Zvuk zap.","Hang be"):tr("Zvuk vyp.","Hang ki"),PANEL,TEXT);
-        LinearLayout.LayoutParams mp=new LinearLayout.LayoutParams(0,dp(54),1);mp.leftMargin=dp(8);footer.addView(mute,mp);
-        mute.setOnClickListener(v->{sound=!sound;if(!sound)cancelSpeech();save();mute.setText(sound?tr("Zvuk zap.","Hang be"):tr("Zvuk vyp.","Hang ki"));});
-        Button points=button(tr("Body ›","Pontok ›"),PANEL,GREEN);
-        LinearLayout.LayoutParams bp=new LinearLayout.LayoutParams(0,dp(54),1);bp.leftMargin=dp(8);footer.addView(points,bp);
-        points.setOnClickListener(v->showScores());
-        marginAdd(root,footer,-2,14);
-        TextView hint=label(tr("Potiahni prstom pre bodovanie","Húzd oldalra a pontozáshoz"),12,MUTED,false);hint.setGravity(Gravity.CENTER);marginAdd(root,hint,-2,9);
-        refreshGame();
+        violationButton=button(tr("Porušenie +","Szabálysértés +")+violationPenalty,0xff653643,TEXT);
+        footer.addView(violationButton,new LinearLayout.LayoutParams(0,dp(53),1.1f));
+        violationButton.setOnClickListener(v->recordViolation());
+        pauseButton=button(tr("Pauza","Szünet"),PANEL,TEXT);
+        LinearLayout.LayoutParams pp=new LinearLayout.LayoutParams(0,dp(53),1);pp.leftMargin=dp(8);footer.addView(pauseButton,pp);
+        pauseButton.setOnClickListener(v->togglePause());marginAdd(root,footer,-2,9);
+        undoTurnButton=button(tr("↶ Vrátiť ťah","↶ Lépés visszavonása"),PANEL,MUTED);
+        undoTurnButton.setTextSize(13);marginAdd(root,undoTurnButton,39,6);undoTurnButton.setOnClickListener(v->askUndoTurn());
+        tabs();refreshGame();
     }
-
-    private final Runnable tick=new Runnable() {
+    private final Runnable tick=new Runnable(){
         public void run(){
-            if(clock==null||!clock.running()||roundEnded||scoreScreen)return;
-            if(clock.expired(now()))advance();
-            else {
-                int s=clock.seconds(now());
-                if(s!=lastSeconds){lastSeconds=s;if(s>=1&&s<=5)sayNumber(s);}
+            if(clock==null||!clock.running()||roundEnded||page!=0)return;
+            long at=now();
+            if(clock.expired(at))expire();
+            else{
+                int s=clock.seconds(at);
+                if(s!=lastSeconds){lastSeconds=s;if(s>=1&&(s<=countdown||warningSeconds.contains(s)))announceRemaining(s);}
                 refreshGame();
             }
-            if(clock!=null&&clock.running()&&!roundEnded&&!scoreScreen)handler.postDelayed(this,65);
+            if(clock!=null&&clock.running()&&!roundEnded&&page==0)handler.postDelayed(this,65);
         }
     };
-
-    private void advance() {
+    private void advance(){
         if(clock==null||!clock.running()||roundEnded)return;
         long at=now();
-        // A tap at or after the deadline cannot bypass the penalty.
-        int outgoing=clock.current();
-        boolean timeout=scores.finishTurn(clock,at);
-        cancelSpeech();
-        if(timeout){lastPenalty=outgoing;if(sound){beep(true);vibrate();}}
-        else lastPenalty=-1;
-        lastSeconds=-1;nextAllowed=at+650;save();refreshGame();
-        announce(timeout);
+        if(clock.expired(at)){expire();return;}
+        if(!GameBook.manualTurn(current(),clock,at,wall()))return;
+        cancelSpeech();lastNotice="";lastSeconds=-1;nextAllowed=at+650;save();refreshGame();announce(false);
     }
-    private void refreshGame() {
-        if(clock==null||face==null||scoreScreen)return;
+    private void expire(){
+        if(clock==null||roundEnded||waiting||!GameBook.expire(current(),clock,now(),wall(),timeoutPenalty))return;
+        waiting=true;lastNotice=players.get(clock.current()).name+" +"+timeoutPenalty+tr(" bodov za čas"," pont időtúllépésért");
+        handler.removeCallbacks(tick);cancelSpeech();if(sound){beep(true);vibrate();announceExpiry();}
+        shownIndex=-1;save();refreshGame();
+    }
+    private void recordViolation(){
+        if(clock==null||roundEnded||waiting||!clock.running())return;
+        if(clock.expired(now())){expire();return;}
+        int player=clock.current();current().add(GameBook.VIOLATION,player,violationPenalty,wall(),false);
+        lastNotice=players.get(player).name+" +"+violationPenalty+tr(" za porušenie"," szabálysértésért");
+        shownIndex=-1;save();refreshGame();
+    }
+    private void refreshGame(){
+        if(clock==null||face==null||page!=0)return;
         long ms=clock.millis(now());int s=clock.seconds(now());
         float f=(float)ms/clock.durationMs();
-        int color=s<=5?RED:f<=0.25f?ORANGE:f<=0.5f?YELLOW:GREEN;
-        int surface=s<=5?0xff411e2c:f<=0.25f?0xff422b20:f<=0.5f?0xff393521:0xff142e2a;
-        if(shownIndex!=clock.current()) {
+        int color=waiting||s<=5?RED:f<=0.25f?ORANGE:f<=0.5f?YELLOW:GREEN;
+        int surface=waiting||s<=5?0xff411e2c:f<=0.25f?0xff422b20:f<=0.5f?0xff393521:0xff142e2a;
+        if(shownIndex!=clock.current()){
             shownIndex=clock.current();
             activeName.setText(roundEnded?tr("Kolo skončilo","A kör véget ért"):players.get(clock.current()).name);
-            activeScore.setText(roundEnded?tr("Kolo ","Kör ")+round:scores.total(clock.current())+tr(" bodov"," pont"));
-            nextName.setText(roundEnded?tr("Výsledky nájdeš v bodovaní","Az eredmények a pontozásnál"):tr("Nasleduje: ","Következő: ")+players.get(clock.nextIndex()).name);
-            penaltyNotice.setText(lastPenalty<0?"":players.get(lastPenalty).name+" +5"+tr(" bodov za čas"," pont időtúllépésért"));
-            penaltyNotice.setVisibility(lastPenalty<0?View.GONE:View.VISIBLE);
+            activeScore.setText(roundEnded?tr("Kolo ","Kör ")+current().number:game().points(clock.current())+tr(" bodov"," pont"));
+            nextName.setText(roundEnded?tr("Výsledky v bodovaní","Eredmények a pontozásnál"):tr("Nasleduje: ","Következő: ")+players.get(clock.nextIndex()).name);
+            penaltyNotice.setText(lastNotice);penaltyNotice.setVisibility(lastNotice.isEmpty()?View.GONE:View.VISIBLE);
+            undoTurnButton.setEnabled(!waiting&&!roundEnded&&current().reversibleTurn(clock.current())!=null);
+            undoTurnButton.setAlpha(undoTurnButton.isEnabled()?1f:0.4f);
         }
-        if(shownColor!=color||shownRunning!=clock.running()) {
+        if(shownColor!=color||shownRunning!=clock.running()){
             shownColor=color;shownRunning=clock.running();
             root.setBackgroundColor(roundEnded?BG:surface);getWindow().setStatusBarColor(roundEnded?BG:surface);getWindow().setNavigationBarColor(roundEnded?BG:surface);
-            clockState.setText(roundEnded?tr("KONIEC KOLA","KÖR VÉGE"):clock.running()?tr("NA ŤAHU","JÁTÉKOS"):tr("PAUZA","SZÜNET"));
-            clockState.setTextColor(color);face.setClickable(clock.running()&&!roundEnded);
-            pauseButton.setEnabled(!roundEnded);pauseButton.setAlpha(roundEnded?0.45f:1f);
+            clockState.setText(roundEnded?tr("KONIEC KOLA","KÖR VÉGE"):waiting?tr("ČAS VYPRŠAL","LEJÁRT AZ IDŐ"):clock.running()?tr("NA ŤAHU","JÁTÉKOS"):tr("PAUZA","SZÜNET"));
+            clockState.setTextColor(color);face.setClickable(clock.running()&&!roundEnded&&!waiting);
+            violationButton.setEnabled(clock.running()&&!waiting&&!roundEnded);violationButton.setAlpha(violationButton.isEnabled()?1f:.45f);
+            pauseButton.setEnabled(!roundEnded);pauseButton.setAlpha(roundEnded?.45f:1f);
+            pauseButton.setBackground(rounded(waiting?GREEN:PANEL,16));pauseButton.setTextColor(waiting?BG:TEXT);
             pauseButton.setText(clock.running()?tr("Pauza","Szünet"):tr("Pokračovať","Folytatás"));
         }
         face.update(roundEnded?0:s,roundEnded?0:f,color,!clock.running());
     }
-    private void pauseGame() {
+    private void pauseGame(){
         if(clock==null||!clock.running())return;
-        long at=now();
-        if(clock.expired(at)){advance();at=now();}
+        long at=now();if(clock.expired(at)){expire();return;}
         clock.pause(at);handler.removeCallbacks(tick);cancelSpeech();refreshGame();save();
     }
-    private void togglePause() {
-        if(clock==null||roundEnded||scoreScreen)return;
-        if(clock.running())pauseGame();
-        else {clock.resume(now());lastSeconds=-1;nextAllowed=now()+350;refreshGame();save();if(clock.seconds(now())>5)announce(false);handler.removeCallbacks(tick);handler.post(tick);}
+    private void togglePause(){
+        if(clock==null||roundEnded||page!=0)return;
+        if(clock.running()){pauseGame();return;}
+        if(waiting){
+            if(!GameBook.continueExpired(clock,now()))return;
+            waiting=false;lastNotice="";shownIndex=-1;cancelSpeech();
+        }else clock.resume(now());
+        lastSeconds=-1;nextAllowed=now()+350;refreshGame();save();
+        if(clock.seconds(now())>countdown)announce(false);
+        handler.removeCallbacks(tick);handler.post(tick);
     }
-    private void askExit() {
-        if(clock==null||roundEnded){showScores();return;}
+    private void askUndoTurn(){
+        if(clock==null||waiting||roundEnded)return;
+        GameBook.Event event=current().reversibleTurn(clock.current());if(event==null)return;
+        boolean running=clock.running();pauseGame();
+        if(waiting){refreshGame();return;}
+        AlertDialog d=new AlertDialog.Builder(this).setTitle(tr("Vrátiť posledný ťah?","Visszavonod az utolsó lépést?"))
+            .setMessage(tr("Obnoví sa čas predchádzajúceho hráča. Aktuálny rozbehnutý ťah sa nezapočíta.","Az előző játékos ideje visszaáll. A mostani megkezdett lépés nem számít."))
+            .setPositiveButton(tr("Vrátiť","Visszavonás"),(a,b)->{
+                GameBook.Event e=current().undoTurn(clock.current());if(e==null)return;
+                clock=TurnClock.restorePaused(players.size(),duration,e.player,Math.max(1,duration*1000L-e.value),now());
+                lastNotice="";shownIndex=-1;shownColor=0;save();refreshGame();if(running)togglePause();
+            }).setNegativeButton(tr("Zrušiť","Mégse"),(a,b)->{if(running)togglePause();}).create();
+        d.setOnCancelListener(a->{if(running)togglePause();});d.show();
+    }
+    private void askExit(){
+        if(game()==null)return;if(roundEnded){showScores();return;}
         final boolean wasRunning=clock.running();pauseGame();
         AlertDialog d=new AlertDialog.Builder(this).setTitle(tr("Ukončiť kolo?","Befejezed a kört?"))
-            .setMessage(tr("Pripočítaj hráčom hodnoty zvyšných kameňov v bodovaní.","Add hozzá a megmaradt kövek értékét a pontozásnál."))
-            .setPositiveButton(tr("Koniec kola","Kör vége"),(a,b)->{roundEnded=true;roundScored=false;lastBatchFinal=false;scores.clearUndo();save();showScores();})
-            .setNegativeButton(tr("Späť","Vissza"),(a,b)->{if(wasRunning&&clock!=null&&!clock.running()&&!scoreScreen)togglePause();}).create();
-        d.setOnCancelListener(a->{if(wasRunning&&clock!=null&&!clock.running()&&!scoreScreen)togglePause();});d.show();
+            .setMessage(tr("Zadaj zvyšné body a potvrď víťaza kola.","Add meg a megmaradt kövek pontjait és a kör győztesét."))
+            .setPositiveButton(tr("Koniec kola","Kör vége"),(a,b)->{roundEnded=true;save();showScores();})
+            .setNegativeButton(tr("Späť","Vissza"),(a,b)->{if(wasRunning&&!waiting&&page==0)togglePause();}).create();
+        d.setOnCancelListener(a->{if(wasRunning&&!waiting&&page==0)togglePause();});d.show();
     }
-
-    private void showScores() {
-        if(scores==null||clock==null)return;
-        pauseGame();hideKeyboard();scoreScreen=true;face=null;voiceStatus=null;
-        handler.removeCallbacks(tick);cancelSpeech();newRoot();
-        LinearLayout header=row();
-        TextView title=label(tr("Bodovanie","Pontozás"),29,TEXT,true);
-        header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
-        Button back=button(tr("‹ Časomiera","‹ Időmérő"),PANEL,GREEN);
-        header.addView(back,new LinearLayout.LayoutParams(dp(128),dp(44)));
-        back.setOnClickListener(v->returnToClock());root.addView(header);
-        TextView roundLabel=label(tr("Kolo ","Kör ")+round+"  •  "+(roundEnded?tr("ukončené","befejezve"):tr("pozastavené","szünetel")),14,MUTED,false);
-        marginAdd(root,roundLabel,-2,6);
-        String leaders=leaderNames();
-        int tied=0;for(int i=0;i<players.size();i++)if(scores.rank(i)==1)tied++;
-        String resultText=roundEnded&&roundScored?(tied>1?tr("Víťazi: ","Győztesek: "):tr("Víťaz: ","Győztes: "))+leaders:
-            tied==players.size()?tr("Všetci majú rovnako: ","Mindenki azonos pontszámon: ")+scores.minimum()+tr(" b."," p."):tr("Najmenej bodov: ","Legkevesebb pont: ")+leaders;
-        TextView result=label(resultText,19,GREEN,true);
-        result.setMaxLines(3);marginAdd(root,result,-2,8);
-        TextView rule=label(tr("Za prešvihnutý čas +5 bodov. Vyhráva najnižší súčet.","Időtúllépés: +5 pont. A legkisebb összeg nyer."),13,MUTED,false);
-        marginAdd(root,rule,-2,5);
-        ScrollView scroll=new ScrollView(this);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        LinearLayout content=column();scroll.addView(content);
-        if(roundEnded&&!roundScored)marginAdd(content,label(tr("Zadaj zvyšné body každého hráča (víťazovi 0).","Add meg a megmaradt kövek értékét (a győztesnek 0)."),15,TEXT,false),-2,12);
-        else if(!roundEnded)marginAdd(content,label(tr("Čas stojí. Body môžeš doplniť aj teraz.","Az idő áll. Most is hozzáadhatsz pontokat."),14,MUTED,false),-2,12);
+    private void showScores(){
+        if(game()==null){showSetup();return;}
+        pauseGame();hideKeyboard();page=1;face=null;voiceStatus=null;handler.removeCallbacks(tick);cancelSpeech();newRoot();
+        GameBook.Game g=game();GameBook.Round r=current();
+        root.addView(label(tr("Bodovanie","Pontozás"),29,TEXT,true));
+        marginAdd(root,label(tr("Kolo ","Kör ")+r.number+"  •  "+(roundEnded?tr("ukončené","befejezve"):waiting?tr("čas vypršal","lejárt az idő"):tr("pozastavené","szünetel")),14,MUTED,false),-2,4);
+        String result=r.completed?(r.winner>=0?tr("Víťaz kola: ","Kör győztese: ")+g.names[r.winner]:tr("Kolo bez určeného víťaza","Nincs kijelölt körgyőztes")):tr("Vedie: ","Vezet: ")+leaderNames(g);
+        marginAdd(root,label(result,18,GREEN,true),-2,5);
+        if(r.completed)marginAdd(root,label(tr("Celkové vedenie: ","Összesített vezető: ")+leaderNames(g),14,MUTED,false),-2,4);
+        ScrollView scroll=new ScrollView(this);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));LinearLayout content=column();scroll.addView(content);
+        if(!r.completed)marginAdd(content,label(roundEnded?tr("Zvyšné kamene: víťazovi nechaj prázdne alebo zadaj 0. Ostatným zadaj hodnotu.","Megmaradt kövek: a győztesnél hagyd üresen vagy írj 0-t. A többieknél add meg a pontokat."):tr("Ručné body počas kola (neovplyvňujú určenie víťaza).","Kézi pontok a kör közben (nem hatnak a győztes kijelölésére)."),14,MUTED,false),-2,8);
         final EditText[] entries=new EditText[players.size()];
         for(int i=0;i<players.size();i++){
-            final int pos=i;
-            LinearLayout panel=column();panel.setPadding(dp(13),dp(10),dp(13),dp(10));panel.setBackground(rounded(PANEL,16));
+            int pos=i;LinearLayout panel=column();panel.setPadding(dp(12),dp(10),dp(12),dp(10));panel.setBackground(rounded(PANEL,16));
             LinearLayout top=row();
-            TextView name=label(scores.rank(i)+".  "+players.get(i).name,19,scores.rank(i)==1?GREEN:TEXT,true);name.setMaxLines(2);
-            top.addView(name,new LinearLayout.LayoutParams(0,-2,1));
-            TextView total=label(String.valueOf(scores.total(i)),27,TEXT,true);total.setGravity(Gravity.END);
-            top.addView(total,new LinearLayout.LayoutParams(-2,-2));panel.addView(top);
+            TextView name=label(g.rank(i)+".  "+g.names[i]+(r.completed&&r.winner==i?"  🏆":""),18,g.rank(i)==1?GREEN:TEXT,true);name.setMaxLines(2);
+            top.addView(name,new LinearLayout.LayoutParams(0,-2,1));top.addView(label(String.valueOf(g.points(i)),26,TEXT,true));panel.addView(top);
             LinearLayout bottom=row();
-            TextView detail=label(tr("Za čas: ","Időért: ")+scores.timeoutPoints(i),13,MUTED,false);
-            bottom.addView(detail,new LinearLayout.LayoutParams(0,-2,1));
-            if(!roundEnded||!roundScored){
-                TextView plus=label("+",20,MUTED,true);bottom.addView(plus,new LinearLayout.LayoutParams(dp(24),-2));
-                EditText points=input(scoreDraft[i],"0");
-                points.setInputType(InputType.TYPE_CLASS_NUMBER);points.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4)});
-                points.setGravity(Gravity.CENTER);points.setContentDescription(tr("Pridať body: ","Pont hozzáadása: ")+players.get(i).name);
-                entries[i]=points;watch(points,v->scoreDraft[pos]=v);
-                bottom.addView(points,new LinearLayout.LayoutParams(dp(88),dp(44)));
-            }
+            String summary=tr("Čas: ","Idő: ")+(g.sum(GameBook.TIMEOUT,i)+g.sum(GameBook.LEGACY_TIME,i))+tr("  |  Poruš.: ","  |  Szab.: ")+g.sum(GameBook.VIOLATION,i);
+            bottom.addView(label(summary,13,MUTED,false),new LinearLayout.LayoutParams(0,-2,1));
+            if(!r.completed){
+                EditText points=input(scoreDraft[i],roundEnded?"0":"+0");points.setInputType(InputType.TYPE_CLASS_NUMBER);
+                points.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4)});points.setGravity(Gravity.CENTER);
+                points.setContentDescription(g.names[i]+tr(" – body"," – pontok"));entries[i]=points;watch(points,text->scoreDraft[pos]=text);
+                bottom.addView(points,new LinearLayout.LayoutParams(dp(82),dp(43)));
+            }else bottom.addView(label(tr("Kamene: ","Kövek: ")+r.rack[i],13,MUTED,false));
             marginAdd(panel,bottom,-2,5);marginAdd(content,panel,-2,8);
         }
         gap(content,8);
-        if(!roundEnded||!roundScored){
-            Button add=button(tr("PRIPOČÍTAŤ BODY","PONTOK HOZZÁADÁSA"),GREEN,BG);add.setTextSize(17);
-            marginAdd(root,add,56,8);add.setOnClickListener(v->applyPoints(entries));
+        if(!r.completed){
+            Button add=button(roundEnded?tr("ULOŽIŤ VÝSLEDOK KOLA","KÖR EREDMÉNYÉNEK MENTÉSE"):tr("PRIPOČÍTAŤ BODY","PONTOK HOZZÁADÁSA"),GREEN,BG);
+            marginAdd(root,add,51,7);add.setOnClickListener(v->applyPoints(entries));
+            if(!roundEnded&&lastManualBatch(r)>=0){
+                Button undo=button(tr("Vrátiť posledné ručné body","Utolsó kézi pontok visszavonása"),PANEL,MUTED);
+                marginAdd(root,undo,40,5);undo.setOnClickListener(v->undoManual(r));
+            }
         }
-        if(scores.canUndo()){
-            Button undo=button(tr("Vrátiť posledné pridanie","Utolsó hozzáadás visszavonása"),PANEL,MUTED);
-            marginAdd(root,undo,45,7);undo.setOnClickListener(v->undoPoints());
-        }
-        if(roundEnded&&roundScored){
-            Button next=button(tr("ĎALŠIE KOLO","KÖVETKEZŐ KÖR"),GREEN,BG);next.setTextSize(18);
-            marginAdd(root,next,57,8);next.setOnClickListener(v->{round++;beginRound();});
-            Button reset=button(tr("Nová hra (vynulovať)","Új játék (nullázás)"),PANEL,TEXT);
-            marginAdd(root,reset,46,8);reset.setOnClickListener(v->askReset());
-        }else {
-            Button secondary=button(roundEnded?tr("Opraviť: pokračovať v kole","Javítás: kör folytatása"):tr("Ukončiť kolo","Kör vége"),PANEL,TEXT);
-            marginAdd(root,secondary,45,7);
-            secondary.setOnClickListener(v->{
-                if(roundEnded){roundEnded=false;roundScored=false;save();returnToClock();}
-                else askExit();
-            });
-        }
-        save();
+        LinearLayout actions=row();
+        Button secondary=button(r.completed?tr("ĎALŠIE KOLO","KÖVETKEZŐ KÖR"):roundEnded?tr("Späť do kola","Vissza a körbe"):tr("Koniec kola","Kör vége"),r.completed?GREEN:PANEL,r.completed?BG:TEXT);
+        actions.addView(secondary,new LinearLayout.LayoutParams(0,dp(48),1));secondary.setOnClickListener(v->{
+            if(r.completed)nextRound();else if(roundEnded){roundEnded=false;save();returnToClock();}else askExit();
+        });
+        Button reset=button(tr("Nová hra / reset","Új játék / nullázás"),PANEL,TEXT);
+        LinearLayout.LayoutParams rp=new LinearLayout.LayoutParams(0,dp(48),1);rp.leftMargin=dp(7);actions.addView(reset,rp);reset.setOnClickListener(v->askReset());marginAdd(root,actions,-2,7);
+        if(r.completed&&!r.legacy){Button edit=button(tr("Opraviť body kola","Kör pontjainak javítása"),PANEL,MUTED);marginAdd(root,edit,39,6);edit.setOnClickListener(v->editRound(g,r));}
+        tabs();save();
     }
-    private String leaderNames(){
-        ArrayList<String> names=new ArrayList<>();
-        for(int i=0;i<players.size();i++)if(scores.total(i)==scores.minimum())names.add(players.get(i).name);
-        return String.join(", ",names)+" ("+scores.minimum()+tr(" b.)"," p.)");
+    private String leaderNames(GameBook.Game g){
+        ArrayList<String> names=new ArrayList<>();for(int i=0;i<g.names.length;i++)if(g.rank(i)==1)names.add(g.names[i]);
+        return String.join(", ",names)+" ("+g.minimum()+tr(" b.)"," p.)");
     }
     private void applyPoints(EditText[] views){
-        int[] values=new int[players.size()];boolean any=false;
+        int[] values=new int[players.size()];boolean any=false;int blank=0;
         for(int i=0;i<values.length;i++)try{
-            String value=scoreDraft[i].trim();values[i]=value.isEmpty()?0:Integer.parseInt(value);
-            if(values[i]<0||values[i]>ScoreBoard.MAX_ENTRY)throw new NumberFormatException();
-            any|=values[i]>0;
-        }catch(NumberFormatException e){if(views[i]!=null)views[i].setError(tr("Zadaj 0–9999","0–9999 között"));return;}
-        if(!roundEnded&&!any){Toast.makeText(this,tr("Zadaj body.","Adj meg pontokat."),Toast.LENGTH_SHORT).show();return;}
-        scores.addRemaining(values);lastBatchFinal=roundEnded;if(roundEnded)roundScored=true;
-        java.util.Arrays.fill(scoreDraft,"");hideKeyboard();save();showScores();
+            String value=scoreDraft[i].trim();if(value.isEmpty())blank++;
+            values[i]=value.isEmpty()?0:Integer.parseInt(value);
+            if(values[i]<0||values[i]>GameBook.MAX_POINTS)throw new NumberFormatException();any|=values[i]>0;
+        }catch(NumberFormatException e){if(views[i]!=null)views[i].setError("0–9999");return;}
+        if(!roundEnded){
+            if(!any){toast(tr("Zadaj body.","Adj meg pontokat."));return;}
+            long at=wall();for(int i=0;i<values.length;i++)if(values[i]>0)current().add(GameBook.MANUAL_POINTS,i,values[i],at,false);
+            Arrays.fill(scoreDraft,"");hideKeyboard();save();showScores();return;
+        }
+        if(blank>1){toast(tr("Vyplň hodnoty všetkých okrem jedného hráča (alebo zadaj 0).","Legfeljebb egy mezőt hagyj üresen (vagy írj 0-t)."));return;}
+        if(blank==1&&GameBook.inferredWinner(values)<0){toast(tr("Nejasný víťaz. Zadaj výslovne 0 alebo hodnotu do každého poľa.","Nem egyértelmű győztes. Minden mezőbe írj pontot vagy 0-t."));return;}
+        chooseWinner(game(),values,winner->finishRound(values,winner));
     }
-    private void undoPoints(){
-        if(!scores.canUndo())return;
-        for(int i=0;i<scoreDraft.length;i++)scoreDraft[i]=scores.lastAddition(i)==0?"":String.valueOf(scores.lastAddition(i));
-        scores.undoRemaining();if(lastBatchFinal)roundScored=false;lastBatchFinal=false;
+    private long lastManualBatch(GameBook.Round r){for(int i=r.events.size()-1;i>=0;i--)if(r.events.get(i).kind==GameBook.MANUAL_POINTS)return r.events.get(i).at;return -1;}
+    private void undoManual(GameBook.Round r){
+        long at=lastManualBatch(r);if(at<0)return;
+        Arrays.fill(scoreDraft,"");for(int i=r.events.size()-1;i>=0;i--){GameBook.Event e=r.events.get(i);if(e.kind==GameBook.MANUAL_POINTS&&e.at==at){scoreDraft[e.player]=String.valueOf(e.value);r.events.remove(i);}}
         save();showScores();
     }
+    private void chooseWinner(GameBook.Game g,int[] values,java.util.function.IntConsumer done){
+        int inferred=GameBook.inferredWinner(values);if(inferred>=0){done.accept(inferred);return;}
+        String[] options=Arrays.copyOf(g.names,g.names.length+1);options[g.names.length]=tr("Bez určeného víťaza","Nincs kijelölt győztes");
+        new AlertDialog.Builder(this).setTitle(tr("Nejasný výsledok – vyber víťaza","Nem egyértelmű eredmény – válassz győztest"))
+            .setItems(options,(a,b)->done.accept(b==g.names.length?-1:b)).setNegativeButton(tr("Zrušiť","Mégse"),null).show();
+    }
+    private void recordPartial(){
+        if(clock==null||waiting||current().completed)return;
+        long spent=clock.durationMs()-clock.millis(now());
+        if(spent>0)current().add(GameBook.TURN,clock.current(),spent,wall(),false);
+    }
+    private void finishRound(int[] values,int winner){
+        if(current().completed)return;
+        recordPartial();current().complete(values,winner,wall());Arrays.fill(scoreDraft,"");save();hideKeyboard();showScores();announceWinner(game(),current());
+    }
     private void askReset(){
+        if(game()==null)return;
         new AlertDialog.Builder(this).setTitle(tr("Začať novú hru?","Új játék indítása?"))
-            .setMessage(tr("Všetky body sa vynulujú. Mená hráčov zostanú.","Minden pont törlődik. A játékosnevek megmaradnak."))
-            .setPositiveButton(tr("Nová hra","Új játék"),(a,b)->showSetup())
+            .setMessage(tr("Výsledky tejto hry sa uložia do histórie. Nová hra začne od 0, mená zostanú. Nedokončené kolo ostane nedokončené.","A játék eredményei az előzményekben maradnak. Az új játék 0-ról indul, a nevek megmaradnak. A befejezetlen kör nem lesz lezárt."))
+            .setPositiveButton(tr("Nová hra","Új játék"),(a,b)->{pauseGame();recordPartial();book.archive(wall());showSetup();})
             .setNegativeButton(tr("Zrušiť","Mégse"),null).show();
     }
-    private void returnToClock(){if(scores==null||clock==null)return;hideKeyboard();save();showGame();}
+    private void returnToClock(){if(game()==null||clock==null){showSetup();return;}hideKeyboard();save();showGame();}
+    private String date(long at){return DateFormat.getDateTimeInstance(DateFormat.SHORT,DateFormat.SHORT,hu?Locale.forLanguageTag("hu-HU"):Locale.forLanguageTag("sk-SK")).format(new Date(at));}
+    private String time(long millis){long sec=millis/1000;return sec>=60?String.format(Locale.ROOT,"%d:%02d",sec/60,sec%60):String.format(hu?Locale.forLanguageTag("hu-HU"):Locale.forLanguageTag("sk-SK"),"%.1f s",millis/1000.0);}
+    private void toast(String text){Toast.makeText(this,text,Toast.LENGTH_LONG).show();}
+    private void preparePage(int index){
+        pauseGame();hideKeyboard();page=index;face=null;voiceStatus=null;cancelSpeech();handler.removeCallbacks(tick);
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);newRoot();
+    }
+    private LinearLayout scrolling(){
+        ScrollView scroll=new ScrollView(this);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));LinearLayout content=column();scroll.addView(content);return content;
+    }
+    private LinearLayout panel(LinearLayout content){
+        LinearLayout panel=column();panel.setPadding(dp(12),dp(12),dp(12),dp(12));panel.setBackground(rounded(PANEL,16));marginAdd(content,panel,-2,9);return panel;
+    }
+    private void showHistory(){
+        preparePage(2);
+        LinearLayout head=row();head.addView(label(tr("História hier","Játékelőzmények"),29,TEXT,true),new LinearLayout.LayoutParams(0,-2,1));
+        Button backup=button(tr("Záloha","Mentés"),PANEL,MUTED);head.addView(backup,new LinearLayout.LayoutParams(dp(82),dp(40)));
+        backup.setOnClickListener(v->backupMenu());root.addView(head);
+        LinearLayout content=scrolling();
+        if(book.games.isEmpty())marginAdd(content,label(tr("Zatiaľ žiadne hry.","Még nincs játék."),16,MUTED,false),-2,16);
+        for(int i=book.games.size()-1;i>=0;i--){
+            GameBook.Game g=book.games.get(i);LinearLayout card=panel(content);
+            card.addView(label((g==game()?tr("Aktuálna hra","Aktuális játék"):tr("Hra","Játék"))+"  •  "+date(g.started),16,GREEN,true));
+            card.addView(label(tr("Najmenej bodov: ","Legkevesebb pont: ")+leaderNames(g),14,MUTED,false));
+            for(int j=g.rounds.size()-1;j>=0;j--){
+                GameBook.Round r=g.rounds.get(j);
+                String winner=r.completed?(r.winner>=0?"🏆 "+g.names[r.winner]:r.legacy?tr("prenesené body","átvitt pontok"):tr("bez víťaza","nincs győztes")):tr("nedokončené","befejezetlen");
+                Button detail=button(tr("Kolo ","Kör ")+r.number+" · "+winner+"  ›",0xff293a50,TEXT);detail.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);
+                marginAdd(card,detail,46,8);detail.setOnClickListener(v->roundDetail(g,r));
+                StringBuilder line=new StringBuilder();for(int k=0;k<g.names.length;k++){if(k>0)line.append("  ·  ");line.append(g.names[k]).append(" ").append(r.points(k));}
+                marginAdd(card,label(line.toString(),13,MUTED,false),-2,5);
+            }
+        }
+        tabs();save();
+    }
+    private void roundDetail(GameBook.Game g,GameBook.Round r){
+        ScrollView scroll=new ScrollView(this);LinearLayout content=column();content.setPadding(dp(16),dp(8),dp(16),dp(12));scroll.addView(content);
+        content.addView(label((r.completed&&r.winner>=0?"🏆 "+g.names[r.winner]+"  ·  ":"")+tr("Čas hry: ","Játékidő: ")+time(r.activeMs()),17,GREEN,true));
+        for(int i=0;i<g.names.length;i++){
+            String detail=g.names[i]+"   "+r.points(i)+tr(" b."," p.")+"\n"+tr("Kamene: ","Kövek: ")+(r.completed?r.rack[i]:"–")
+                +"  ·  "+tr("Čas: ","Idő: ")+(r.sum(GameBook.TIMEOUT,i)+r.sum(GameBook.LEGACY_TIME,i))
+                +"  ·  "+tr("Porušenia: ","Szabálysértés: ")+r.sum(GameBook.VIOLATION,i)
+                +"\n"+tr("Ťahy: ","Lépések: ")+r.count(GameBook.TURN,i)+"  ·  "+tr("Trvanie: ","Időtartam: ")+time(r.sum(GameBook.TURN,i));
+            marginAdd(content,label(detail,15,TEXT,false),-2,10);
+        }
+        marginAdd(content,label(tr("Zapísané udalosti","Rögzített események"),17,TEXT,true),-2,15);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(tr("Kolo ","Kör ")+r.number).setView(scroll).setPositiveButton(tr("Zavrieť","Bezárás"),null).create();
+        boolean found=false;
+        for(GameBook.Event e:r.events){
+            if(e.kind==GameBook.TURN)continue;found=true;
+            String kind=e.kind==GameBook.TIMEOUT?tr("Vypršaný čas","Időtúllépés"):e.kind==GameBook.VIOLATION?tr("Porušenie","Szabálysértés"):e.kind==GameBook.MANUAL_POINTS?tr("Ručné body","Kézi pontok"):tr("Prenesené staré body","Korábbi átvitt pontok");
+            LinearLayout row=row();row.addView(label(g.names[e.player]+" +"+e.value+" · "+kind+"\n"+date(e.at),14,MUTED,false),new LinearLayout.LayoutParams(0,-2,1));
+            if(e.kind==GameBook.TIMEOUT||e.kind==GameBook.VIOLATION||e.kind==GameBook.MANUAL_POINTS){
+                Button delete=button("×",0xff653643,TEXT);row.addView(delete,new LinearLayout.LayoutParams(dp(44),dp(44)));
+                delete.setContentDescription(tr("Odstrániť body","Pontok törlése"));delete.setOnClickListener(v->new AlertDialog.Builder(this)
+                    .setTitle(tr("Odstrániť túto udalosť?","Törlöd ezt az eseményt?"))
+                    .setMessage(g.names[e.player]+" −"+e.value+tr(" bodov"," pont"))
+                    .setPositiveButton(tr("Odstrániť","Törlés"),(a,b)->{r.removePenalty(e);save();dialog.dismiss();showHistory();roundDetail(g,r);})
+                    .setNegativeButton(tr("Zrušiť","Mégse"),null).show());
+            }
+            marginAdd(content,row,-2,7);
+        }
+        if(!found)marginAdd(content,label(tr("Žiadne tresty ani ručné body.","Nincs büntetés vagy kézi pont."),14,MUTED,false),-2,6);
+        if(r.completed&&!r.legacy){Button edit=button(tr("Opraviť výsledok kola","Kör eredményének javítása"),PANEL,GREEN);marginAdd(content,edit,47,10);edit.setOnClickListener(v->{dialog.dismiss();editRound(g,r);});}
+        dialog.show();
+    }
+    private void editRound(GameBook.Game g,GameBook.Round r){
+        if(r.legacy)return;
+        ScrollView scroll=new ScrollView(this);LinearLayout content=column();content.setPadding(dp(16),dp(8),dp(16),dp(8));scroll.addView(content);
+        EditText[] values=new EditText[g.names.length];for(int i=0;i<values.length;i++){
+            content.addView(label(g.names[i],16,TEXT,true));EditText field=input(String.valueOf(r.rack[i]),"0");field.setInputType(InputType.TYPE_CLASS_NUMBER);values[i]=field;marginAdd(content,field,46,5);gap(content,8);
+        }
+        AlertDialog d=new AlertDialog.Builder(this).setTitle(tr("Oprava zvyšných bodov","Maradék pontok javítása")).setView(scroll)
+            .setPositiveButton(tr("Uložiť","Mentés"),null).setNegativeButton(tr("Zrušiť","Mégse"),null).create();
+        d.setOnShowListener(x->d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            int[] n=new int[values.length];for(int i=0;i<n.length;i++){n[i]=number(values[i],r.rack[i],0,GameBook.MAX_POINTS,true);if(n[i]<0)return;}
+            d.dismiss();chooseWinner(g,n,winner->{r.complete(n,winner,r.finished);save();if(page==1)showScores();else showHistory();});
+        }));d.show();
+    }
+    private void showStats(){
+        preparePage(3);if(game()==null)statsAll=true;root.addView(label(tr("Štatistika hráčov","Játékosstatisztika"),29,TEXT,true));
+        LinearLayout controls=row();Button all=button(tr("Všetky hry","Minden játék"),statsAll?GREEN:PANEL,statsAll?BG:TEXT);
+        Button curr=button(tr("Táto hra","Ez a játék"),!statsAll?GREEN:PANEL,!statsAll?BG:TEXT);
+        controls.addView(all,new LinearLayout.LayoutParams(0,dp(43),1));LinearLayout.LayoutParams pp=new LinearLayout.LayoutParams(0,dp(43),1);pp.leftMargin=dp(7);controls.addView(curr,pp);
+        curr.setEnabled(game()!=null);if(game()==null)statsAll=true;all.setOnClickListener(v->{statsAll=true;showStats();});curr.setOnClickListener(v->{statsAll=false;showStats();});marginAdd(root,controls,-2,9);
+        LinearLayout content=scrolling();ArrayList<GameBook.Stats> stats=book.stats(statsAll?null:game());stats.sort((a,b)->Integer.compare(b.wins,a.wins));
+        if(stats.isEmpty())marginAdd(content,label(tr("Zatiaľ bez štatistiky.","Még nincs statisztika."),16,MUTED,false),-2,12);
+        for(GameBook.Stats s:stats){
+            LinearLayout c=panel(content);c.addView(label(s.name,23,GREEN,true));
+            statLine(c,tr("Odohrané / vyhrané kolá","Játszott / megnyert körök"),s.rounds+" / "+s.wins+" ("+(s.rounds==0?"—":Math.round(100.0*s.wins/s.rounds)+"%")+")");
+            statLine(c,tr("Body celkom","Összes pont"),String.valueOf(s.points));
+            statLine(c,tr("Priemerný ťah","Átlagos lépés"),s.turns==0?"—":time(Math.round(s.averageTurnMs())));
+            statLine(c,tr("Najrýchlejší ťah","Leggyorsabb lépés"),s.turns==0?"—":time(s.fastestMs));
+            statLine(c,tr("Priemer času za kolo","Átlagos idő körönként"),s.rounds==0?"—":time(Math.round(s.averageRoundMs())));
+            statLine(c,tr("Celkový aktívny čas","Összes aktív idő"),time(s.activeMs));statLine(c,tr("Počet ťahov","Lépések száma"),String.valueOf(s.turns));
+            statLine(c,tr("Prekročenia / body","Időtúllépés / pontok"),s.timeouts+"× / "+s.timeoutPoints);
+            statLine(c,tr("Porušenia / body","Szabálysértés / pontok"),s.violations+"× / "+s.violationPoints);
+        }
+        marginAdd(content,label(tr("Štatistika času nezahŕňa prestávky. Staré prenesené body nemajú údaje o ťahoch.","Az idők nem tartalmazzák a szüneteket. A régi átvitt pontokhoz nincs lépésadat."),13,MUTED,false),-2,12);
+        tabs();save();
+    }
+    private void backupMenu(){
+        if(game()==null&&page==0)readSettings(false);save();
+        new AlertDialog.Builder(this).setTitle(tr("Záloha a obnova","Mentés és visszaállítás"))
+            .setItems(new String[]{tr("Exportovať históriu a nastavenia","Előzmények és beállítások exportálása"),tr("Importovať zálohu","Mentés importálása")},(a,b)->{
+                android.content.Intent intent=new android.content.Intent(b==0?android.content.Intent.ACTION_CREATE_DOCUMENT:android.content.Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(android.content.Intent.CATEGORY_OPENABLE);intent.setType("application/json");
+                if(b==0)intent.putExtra(android.content.Intent.EXTRA_TITLE,"Casomiera-backup-"+new java.text.SimpleDateFormat("yyyy-MM-dd",Locale.ROOT).format(new Date())+".json");
+                startActivityForResult(intent,b==0?601:602);
+            }).setNegativeButton(tr("Zrušiť","Mégse"),null).show();
+    }
+    @Override protected void onActivityResult(int request,int result,android.content.Intent data){
+        super.onActivityResult(request,result,data);
+        if(result!=RESULT_OK||data==null||data.getData()==null||(request!=601&&request!=602))return;
+        if(request==601)try{
+            JSONObject json=new JSONObject();json.put("format","casomiera-backup-v1");
+            JSONObject values=new JSONObject();for(java.util.Map.Entry<String,?> entry:prefs.getAll().entrySet()){
+                Object v=entry.getValue();if(v instanceof Boolean||v instanceof Number||v instanceof String)values.put(entry.getKey(),v);
+            }
+            json.put("preferences",values);
+            try(java.io.OutputStream out=getContentResolver().openOutputStream(data.getData())){if(out==null)throw new java.io.IOException();out.write(json.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));}
+            toast(tr("Záloha uložená.","Mentés elmentve."));
+        }catch(Exception e){toast(tr("Zálohu sa nepodarilo uložiť.","A mentés nem sikerült."));}
+        else try{
+            java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();
+            try(java.io.InputStream in=getContentResolver().openInputStream(data.getData())){
+                if(in==null)throw new java.io.IOException();byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))!=-1){if(bytes.size()+n>10000000)throw new java.io.IOException();bytes.write(buffer,0,n);}
+            }
+            JSONObject json=new JSONObject(bytes.toString("UTF-8"));if(!"casomiera-backup-v1".equals(json.getString("format")))throw new IllegalArgumentException();
+            JSONObject values=json.getJSONObject("preferences");GameStore.decode(values.getString("gameBook"));
+            new AlertDialog.Builder(this).setTitle(tr("Obnoviť zálohu?","Visszaállítod a mentést?"))
+                .setMessage(tr("Aktuálne hry a nastavenia nahradí obsah zálohy.","A jelenlegi játékok és beállítások helyére a mentés tartalma kerül."))
+                .setPositiveButton(tr("Obnoviť","Visszaállítás"),(a,b)->{
+                    SharedPreferences.Editor e=prefs.edit().clear();
+                    for(java.util.Iterator<String> it=values.keys();it.hasNext();){String key=it.next();Object value=values.opt(key);
+                        if(value instanceof String)e.putString(key,(String)value);
+                        else if(value instanceof Boolean)e.putBoolean(key,(Boolean)value);
+                        else if(value instanceof Number){if("turnRemaining".equals(key))e.putLong(key,((Number)value).longValue());else e.putInt(key,((Number)value).intValue());}
+                    }
+                    // Prevent the outgoing Activity from overwriting the restored preferences.
+                    restoringBackup=true;e.commit();recreate();
+                }).setNegativeButton(tr("Zrušiť","Mégse"),null).show();
+        }catch(Exception e){toast(tr("Neplatná záloha.","Érvénytelen mentés."));}
+    }
+    private void statLine(LinearLayout card,String name,String value){
+        LinearLayout row=row();row.addView(label(name,13,MUTED,false),new LinearLayout.LayoutParams(0,-2,1));row.addView(label(value,15,TEXT,true));marginAdd(card,row,-2,7);
+    }
     @Override public boolean dispatchTouchEvent(MotionEvent event){
-        if(scores==null)return super.dispatchTouchEvent(event);
+        if(game()==null&&page==0)return super.dispatchTouchEvent(event);
         int action=event.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN){downX=event.getX();downY=event.getY();swiping=false;}
         if((action==MotionEvent.ACTION_MOVE||action==MotionEvent.ACTION_UP)&&!swiping){
             float dx=Math.abs(event.getX()-downX),dy=Math.abs(event.getY()-downY);
-            if(dx>dp(64)&&dx>dy*1.65f){
-                swiping=true;
-                MotionEvent cancel=MotionEvent.obtain(event);cancel.setAction(MotionEvent.ACTION_CANCEL);
-                super.dispatchTouchEvent(cancel);cancel.recycle();
-                if(action==MotionEvent.ACTION_MOVE)return true;
-            }
+            if(dx>dp(64)&&dx>dy*1.65f){swiping=true;MotionEvent cancel=MotionEvent.obtain(event);cancel.setAction(MotionEvent.ACTION_CANCEL);super.dispatchTouchEvent(cancel);cancel.recycle();if(action==MotionEvent.ACTION_MOVE)return true;}
         }
         if(swiping){
-            if(action==MotionEvent.ACTION_UP){swiping=false;if(scoreScreen)returnToClock();else showScores();}
-            else if(action==MotionEvent.ACTION_CANCEL)swiping=false;
-            return true;
+            if(action==MotionEvent.ACTION_UP){swiping=false;int index=(page+(event.getX()<downX?1:3))%4;if(game()==null&&index==1)index=event.getX()<downX?2:0;navigate(index);}
+            else if(action==MotionEvent.ACTION_CANCEL)swiping=false;return true;
         }
         return super.dispatchTouchEvent(event);
     }
@@ -587,18 +841,27 @@ public class MainActivity extends Activity {
         }catch(RuntimeException e){return false;}
     }
     private void cancelSpeech(){speechToken++;if(tts!=null&&ttsReady)try{tts.stop();}catch(RuntimeException ignored){} if(tone!=null)try{tone.stopTone();}catch(RuntimeException ignored){}}
-    private void announce(boolean timeout) {
-        if(!sound||clock==null)return;
-        final int token=++speechToken;
-        Player p=players.get(clock.current());
-        String phrase=(timeout?tr("Nula. ","Nulla. "):"")+(hu?p.name+" következik.":"Na ťahu je "+p.name+".");
-        Runnable say=()->{if(token==speechToken&&clock!=null&&clock.running()&&sound)speak(phrase,p.kind,false);};
-        if(timeout)handler.postDelayed(say,320);else say.run();
+    private void announce(boolean unused){
+        if(!sound||clock==null||!clock.running())return;
+        final int token=++speechToken;Player p=players.get(clock.current());
+        String phrase=hu?p.name+" következik.":"Na ťahu je "+p.name+".";
+        if(token==speechToken)speak(phrase,p.kind,false);
     }
-    private void sayNumber(int seconds){
+    private void announceExpiry(){
+        if(!sound)return;final int token=++speechToken;
+        handler.postDelayed(()->{if(token==speechToken&&waiting&&clock!=null)speak(tr("Nula. Čas vypršal.","Nulla. Lejárt az idő."),players.get(clock.current()).kind,false);},320);
+    }
+    private void announceRemaining(int seconds){
         if(!sound||clock==null)return;
-        String[] numbers=hu?new String[]{"nulla","egy","kettő","három","négy","öt"}:new String[]{"nula","jeden","dva","tri","štyri","päť"};
-        if(!speak(numbers[seconds],players.get(clock.current()).kind,true))beep(false);
+        String[] small=hu?new String[]{"nulla","egy","kettő","három","négy","öt"}:new String[]{"nula","jeden","dva","tri","štyri","päť"};
+        String number=seconds<=5?small[seconds]:String.valueOf(seconds);
+        boolean count=seconds<=countdown;
+        String phrase=count?number:hu?number+" másodperc van hátra.":"Zostáva "+number+" sekúnd.";
+        if(!speak(phrase,players.get(clock.current()).kind,count))beep(false);
+    }
+    private void announceWinner(GameBook.Game g,GameBook.Round r){
+        if(!sound||r.winner<0||r.winner>=players.size())return;
+        speak(hu?"A kör győztese "+g.names[r.winner]+".":"Kolo vyhráva "+g.names[r.winner]+".",players.get(r.winner).kind,false);
     }
     private void beep(boolean end){if(tone!=null)try{tone.startTone(end?ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD:ToneGenerator.TONE_PROP_BEEP,end?300:110);}catch(RuntimeException ignored){}}
     private void vibrate(){
@@ -607,10 +870,11 @@ public class MainActivity extends Activity {
         }}catch(RuntimeException ignored){}
     }
 
-    @Override protected void onPause(){super.onPause();if(clock!=null){pauseGame();save();}else{readDuration(false);save();cancelSpeech();}}
-    @Override public void onBackPressed(){if(scoreScreen)returnToClock();else if(clock!=null){if(roundEnded)showScores();else askExit();}else super.onBackPressed();}
+    @Override protected void onPause(){super.onPause();if(restoringBackup){handler.removeCallbacks(tick);cancelSpeech();return;}if(clock!=null){pauseGame();save();}else{if(page==0)readSettings(false);save();cancelSpeech();}}
+    @Override protected void onResume(){super.onResume();if(updater!=null)updater.resumeInstall();}
+    @Override public void onBackPressed(){if(page!=0)navigate(0);else if(game()!=null){if(roundEnded)showScores();else askExit();}else super.onBackPressed();}
     @Override protected void onDestroy(){
-        destroyed=true;handler.removeCallbacksAndMessages(null);if(tts!=null){tts.stop();tts.shutdown();}if(tone!=null)tone.release();super.onDestroy();
+        destroyed=true;if(updater!=null)updater.close();handler.removeCallbacksAndMessages(null);if(tts!=null){tts.stop();tts.shutdown();}if(tone!=null)tone.release();super.onDestroy();
     }
 
     private class ClockFace extends View {
@@ -635,7 +899,7 @@ public class MainActivity extends Activity {
             float width=p.measureText(digits);if(width>r*1.65f)p.setTextSize(p.getTextSize()*r*1.65f/width);
             c.drawText(digits,cx,cy-(p.ascent()+p.descent())/2-dp(7),p);
             p.setColor(color);p.setTypeface(Typeface.DEFAULT_BOLD);p.setTextSize(Math.max(dp(12),r*0.10f));
-            String caption=roundEnded?tr("KONIEC KOLA","KÖR VÉGE"):paused?tr("POZASTAVENÉ","SZÜNET"):tr("ŤUKNI PRE ĎALŠIEHO","ÉRINTSD MEG A VÁLTÁSHOZ");
+            String caption=roundEnded?tr("KONIEC KOLA","KÖR VÉGE"):waiting?tr("ČAS VYPRŠAL","LEJÁRT AZ IDŐ"):paused?tr("POZASTAVENÉ","SZÜNET"):tr("ŤUKNI PRE ĎALŠIEHO","ÉRINTSD MEG A VÁLTÁSHOZ");
             float captionWidth=p.measureText(caption);
             if(captionWidth>r*1.6f)p.setTextSize(p.getTextSize()*r*1.6f/captionWidth);
             c.drawText(caption,cx,cy+r*0.36f,p);
